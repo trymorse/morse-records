@@ -92,8 +92,8 @@ jobs:
   # Runs pointers.yml's read and archive steps against recorded attestations that name real door boot
   # records, read live from the shard: the vault's dev boot at log2025-1.rekor.sigstore.dev index
   # 194119183, whose document carries the version 1 proof, and a prod boot at index 231245592, whose
-  # document carries version 2. Then checks each archived leaf with the watcher's own verifier,
-  # check-door.py as trymorse/morse-enclave publishes it.
+  # document carries version 2. Then checks each archived leaf with the watcher's own verifier, check_door.py
+  # and door_records.py as trymorse/morse-enclave publishes them at the pinned commit.
   pointers:
     runs-on: ubuntu-24.04
     steps:
@@ -103,7 +103,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: trymorse/morse-enclave
-          ref: e6cdc422958266cedd937171bc7a3ba35618b225
+          ref: baf86e1d3b6a74ec03470a181f94e407ddd75e9e
           path: enclave
           persist-credentials: false
       - run: |
@@ -173,28 +173,28 @@ jobs:
             git -C "$records" init --quiet
           }
           commit() { git -C "$records" add --all && git -C "$records" -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m "$1"; }
-          # check-door.py at the pinned commit reads only the version 1 proof, so for a version 2 record,
-          # verified prod without-boot checks all but the boot, which the typed pointer then checks alone.
+          # Checks every archived leaf the watcher's way, for version 1 and version 2 boot records alike: the log
+          # entry, the record's SPKI and the Nitro document's boot id, which must equal the pointer's boot.
           verified() {
-            (cd enclave && "$RUNNER_TEMP/venv/bin/python" -I - "$records" "$1" "${2:-}") <<'EOF'
-          import sys, tempfile, types
+            (cd enclave && "$RUNNER_TEMP/venv/bin/python" -I - "$records" "$1") <<'EOF'
+          import sys, tempfile
           from pathlib import Path
-          records, environment, boot = Path(sys.argv[1]), sys.argv[2], sys.argv[3] != "without-boot"
-          cd = types.ModuleType("check_door")
-          cd.__file__ = str(Path("check-door.py").resolve())
-          exec(compile(Path(cd.__file__).read_text(), cd.__file__, "exec"), cd.__dict__)
+          sys.path.insert(0, str(Path.cwd()))
+          import check_door as cd
+          import door_records
+          records, environment = Path(sys.argv[1]), sys.argv[2]
           pointers, notes = cd.read_pointers(records, environment)
           assert pointers and not notes, (pointers, notes)
           shards = cd.rekor.read_shards(cd.read_trusted_root(Path(tempfile.mkdtemp())))[0]
           policy = cd.rekor.make_policy(cd.WITNESS_K, cd.WITNESSES)
           for p in pointers:
               logged = cd.rekor.verify_logged((records / "leaves" / p.log / f"{p.index}.json").read_bytes(), shards, policy)
-              record, document, _, _, _ = cd.read_record(logged.body.certificate)
-              payload = cd.verified(document)
+              record, document, _, _, _ = door_records.read_record(logged.body.certificate)
+              payload = door_records.verified(document)
               found = (logged.origin, logged.index, record["spki_sha256"])
               assert found == (p.log, p.index, p.spki_sha256), (found, p)
-              if boot:
-                  assert cd.hpke_key_id(payload, environment) == p.boot, (cd.hpke_key_id(payload, environment), p)
+              key_id = door_records.hpke_key_id(payload, environment)
+              assert key_id == p.boot, (key_id, p)
           EOF
           }
 
@@ -217,7 +217,7 @@ jobs:
           run "file://$fixtures/v2.json" "file://$fixtures/missing.json" || fail "a run over a version 2 boot record failed"
           [ "$(cat "$records/prod.jsonl" 2>/dev/null)" = "$pointer_v2" ] || fail "a version 2 boot record gave prod.jsonl $(cat "$records/prod.jsonl" 2>/dev/null)"
           [ -e "$records/$leaf_v2" ] || fail "a version 2 boot record archived no leaf"
-          verified prod without-boot || fail "check-door does not verify the leaf archived for a version 2 boot record"
+          verified prod || fail "check-door does not verify the leaf archived for a version 2 boot record"
 
           fresh
           run "file://$fixtures/prod.json" "file://$fixtures/login.html" || fail "a run with a dev record on the prod attestation failed"
