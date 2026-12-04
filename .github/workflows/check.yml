@@ -89,10 +89,11 @@ jobs:
           refuses "a .yaml workflow on a tag" append .github/workflows/other.yaml 'jobs: {x: {runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}]}}'
           exit $failed
 
-  # Runs pointers.yml's read and archive steps against recorded attestations that name a real door boot
-  # record, the vault's dev boot at log2025-1.rekor.sigstore.dev index 194119183, read live from the
-  # shard. Then checks each archived leaf with the watcher's own verifier, check-door.py as
-  # trymorse/morse-enclave publishes it.
+  # Runs pointers.yml's read and archive steps against recorded attestations that name real door boot
+  # records, read live from the shard: the vault's dev boot at log2025-1.rekor.sigstore.dev index
+  # 194119183, whose document carries the version 1 proof, and a prod boot at index 231245592, whose
+  # document carries version 2. Then checks each archived leaf with the watcher's own verifier,
+  # check-door.py as trymorse/morse-enclave publishes it.
   pointers:
     runs-on: ubuntu-24.04
     steps:
@@ -135,6 +136,16 @@ jobs:
            "receipts": [{"door": {"spki_sha256": "$spki", "records": [{"log": "log2025-1.rekor.sigstore.dev", "index": 194119183}]}}]}
           EOF
           sed 's/"environment": "dev"/"environment": "prod"/' "$fixtures/dev.json" >"$fixtures/prod.json"
+          # A prod boot record whose Nitro document carries the version 2 proof: the X25519 key, then the
+          # SHA-256 of the X-Wing key. Its boot is the SHA-256 of that X25519 key, first 16 hex, read from
+          # the document with cbor2 rather than the archive step's parser.
+          spki_v2=e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc
+          pointer_v2='{"log": "log2025-1.rekor.sigstore.dev", "index": 231245592, "spki_sha256": "'$spki_v2'", "boot": "4d85492fd21d407f"}'
+          leaf_v2=leaves/log2025-1.rekor.sigstore.dev/231245592.json
+          cat >"$fixtures/v2.json" <<EOF
+          {"object": "proxy_attestation", "environment": "prod", "proxy_time": 1796346000, "instances": ["hEShATgi", "hEShATgj"],
+           "receipts": [{"door": {"spki_sha256": "$spki_v2", "records": [{"log": "log2025-1.rekor.sigstore.dev", "index": 231245592}]}}]}
+          EOF
           printf '<html><head><title>302 Found</title></head></html>\n' >"$fixtures/login.html"
           # Shell metacharacters and an expression in every field the read step sees.
           mark=$(mktemp -u)
@@ -162,11 +173,13 @@ jobs:
             git -C "$records" init --quiet
           }
           commit() { git -C "$records" add --all && git -C "$records" -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m "$1"; }
+          # check-door.py at the pinned commit reads only the version 1 proof, so for a version 2 record,
+          # verified prod without-boot checks all but the boot, which the typed pointer then checks alone.
           verified() {
-            (cd enclave && "$RUNNER_TEMP/venv/bin/python" -I - "$records" "$1") <<'EOF'
+            (cd enclave && "$RUNNER_TEMP/venv/bin/python" -I - "$records" "$1" "${2:-}") <<'EOF'
           import sys, tempfile, types
           from pathlib import Path
-          records, environment = Path(sys.argv[1]), sys.argv[2]
+          records, environment, boot = Path(sys.argv[1]), sys.argv[2], sys.argv[3] != "without-boot"
           cd = types.ModuleType("check_door")
           cd.__file__ = str(Path("check-door.py").resolve())
           exec(compile(Path(cd.__file__).read_text(), cd.__file__, "exec"), cd.__dict__)
@@ -177,8 +190,11 @@ jobs:
           for p in pointers:
               logged = cd.rekor.verify_logged((records / "leaves" / p.log / f"{p.index}.json").read_bytes(), shards, policy)
               record, document, _, _, _ = cd.read_record(logged.body.certificate)
-              found = (logged.origin, logged.index, record["spki_sha256"], cd.hpke_key_id(cd.verified(document), environment))
-              assert found == (p.log, p.index, p.spki_sha256, p.boot), (found, p)
+              payload = cd.verified(document)
+              found = (logged.origin, logged.index, record["spki_sha256"])
+              assert found == (p.log, p.index, p.spki_sha256), (found, p)
+              if boot:
+                  assert cd.hpke_key_id(payload, environment) == p.boot, (cd.hpke_key_id(payload, environment), p)
           EOF
           }
 
@@ -196,6 +212,12 @@ jobs:
           run "file://$fixtures/missing.json" "file://$fixtures/receipts.json" || fail "a run over the relay's receipts failed"
           [ "$(cat "$records/dev.jsonl" 2>/dev/null)" = "$pointer" ] || fail "the relay's receipts gave dev.jsonl $(cat "$records/dev.jsonl" 2>/dev/null)"
           verified dev || fail "check-door does not verify the leaf archived from the relay's receipts"
+
+          fresh
+          run "file://$fixtures/v2.json" "file://$fixtures/missing.json" || fail "a run over a version 2 boot record failed"
+          [ "$(cat "$records/prod.jsonl" 2>/dev/null)" = "$pointer_v2" ] || fail "a version 2 boot record gave prod.jsonl $(cat "$records/prod.jsonl" 2>/dev/null)"
+          [ -e "$records/$leaf_v2" ] || fail "a version 2 boot record archived no leaf"
+          verified prod without-boot || fail "check-door does not verify the leaf archived for a version 2 boot record"
 
           fresh
           run "file://$fixtures/prod.json" "file://$fixtures/login.html" || fail "a run with a dev record on the prod attestation failed"
