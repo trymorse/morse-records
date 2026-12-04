@@ -371,11 +371,14 @@ jobs:
                   raise Skip(f"the entry carries no {environment} {RECORD_TYPE} record for SPKI {spki}")
               document = cbor(base64.b64decode(record["document"], validate=True))[0]
               user_data = cbor(document[2])[0]["user_data"]
-              prefix = f"morse-proxy-hpke-v1|{environment}|".encode()
-              if not isinstance(user_data, bytes) or not user_data.startswith(prefix) or len(user_data) != len(prefix) + 32:
-                  raise Skip(f"the record's document names no {environment} HPKE key")
-              boot = hashlib.sha256(user_data[len(prefix):]).hexdigest()[:16]
-              return {"log": log, "index": index, "spki_sha256": spki, "boot": boot}
+              # Version 1 names the X25519 key alone; version 2 follows it with the SHA-256 of the X-Wing key.
+              # The boot is the id of the X25519 key under either version.
+              for version, length in (("v1", 32), ("v2", 64)):
+                  prefix = f"morse-proxy-hpke-{version}|{environment}|".encode()
+                  if isinstance(user_data, bytes) and user_data.startswith(prefix) and len(user_data) == len(prefix) + length:
+                      boot = hashlib.sha256(user_data[len(prefix):len(prefix) + 32]).hexdigest()[:16]
+                      return {"log": log, "index": index, "spki_sha256": spki, "boot": boot}
+              raise Skip(f"the record's document names no {environment} HPKE key")
 
 
           def lines_of(path):
