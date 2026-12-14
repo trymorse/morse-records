@@ -1,9 +1,13 @@
 name: check
 
 # Tests pointers.yml before a change to it reaches main. The pointers job takes the steps it tests from
-# pointers.yml, so the tests run the code that writes main.
+# pointers.yml, so the tests run the code that writes main. Morse's publisher pushes a change to
+# README.md or .github to the publish branch first, and moves main to that commit only once these pass
+# there.
 on:
   pull_request:
+  push:
+    branches: [publish]
   workflow_dispatch:
 
 permissions:
