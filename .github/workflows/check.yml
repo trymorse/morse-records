@@ -219,6 +219,15 @@ jobs:
           [ -e "$records/$leaf_v2" ] || fail "a version 2 boot record archived no leaf"
           verified prod || fail "check-door does not verify the leaf archived for a version 2 boot record"
 
+          # As pointers.yml runs: no dev endpoint is given, and prod's pointers still land.
+          fresh
+          temp=$(mktemp -d)
+          (cd "$records" && env -u DEV_ATTESTATION RUNNER_TEMP="$temp" PROD_ATTESTATION="file://$fixtures/v2.json" \
+            bash --noprofile --norc -eo pipefail "$read_step" && RUNNER_TEMP=$temp python3 -I "$archive_step") \
+            || fail "a run with no dev endpoint failed"
+          [ "$(cat "$records/prod.jsonl" 2>/dev/null)" = "$pointer_v2" ] || fail "a run with no dev endpoint gave prod.jsonl $(cat "$records/prod.jsonl" 2>/dev/null)"
+          [ ! -e "$records/dev.jsonl" ] || fail "a run with no dev endpoint wrote dev.jsonl"
+
           fresh
           run "file://$fixtures/prod.json" "file://$fixtures/login.html" || fail "a run with a dev record on the prod attestation failed"
           [ -z "$(git -C "$records" status --porcelain)" ] || fail "a dev record on the prod attestation wrote $(git -C "$records" status --porcelain)"
