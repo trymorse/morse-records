@@ -235,3 +235,5 @@
 {"log": "log2025-1.rekor.sigstore.dev", "index": 247906478, "spki_sha256": "e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc", "boot": "0f3f7b97c1f06aea"}
 {"log": "log2025-1.rekor.sigstore.dev", "index": 249951397, "spki_sha256": "e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc", "boot": "07e7186cb2d4ffe4"}
 {"log": "log2025-1.rekor.sigstore.dev", "index": 249963890, "spki_sha256": "e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc", "boot": "951ef44e6168a28b"}
+{"log": "log2025-1.rekor.sigstore.dev", "index": 251047622, "spki_sha256": "e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc", "boot": "59e60f7b857cc460"}
+{"log": "log2025-1.rekor.sigstore.dev", "index": 251054801, "spki_sha256": "e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc", "boot": "6a287cf19db0c28a"}
