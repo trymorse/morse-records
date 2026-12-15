@@ -2,8 +2,9 @@ name: pointers
 
 # Every 10 minutes, reads /v1/attestation for prod and appends each new pointer to a door boot
 # record in Sigstore's Rekor v2 to <environment>.jsonl, one JSON object a line, and archives the entry's
-# leaf under leaves/<log>/<index>.json. It signs nothing and reads no repository variable or secret. A
-# pointer is a hint: the watcher verifies the entry it names, so a wrong pointer costs only a failed
+# leaf under leaves/<log>/<index>.json. It also reads every entry the log gained since the last run for
+# records of the door keys it knows, so a boot listed only between two runs still gets its pointer. It
+# signs nothing and reads no repository variable or secret. A pointer is a hint: the watcher verifies the entry it names, so a wrong pointer costs only a failed
 # verification, and anyone can check an archived leaf with the log's key and the witnesses' keys.
 on:
   schedule:
@@ -30,6 +31,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Where the last run's scan of each log stopped. Only runs on main save it, and it only says where to
+      # start reading, so a lost or wrong one costs a gap in the scan, which the watcher's check 6 still
+      # catches; it never adds a pointer the archive step's checks refuse.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pointers-scan
+          key: pointers-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pointers-scan-
 
       # Writes each attestation answer to a file and reads it only with jq. An environment that does not
       # answer with its attestation is skipped with a warning, so the other environment's pointers still
@@ -79,15 +89,26 @@ jobs:
             echo "$environment: $(wc -l <"$dir/$environment.candidates") receipts on $url"
           done
 
-      # For each candidate not yet in <environment>.jsonl, reads the entry from the shard's tiles. The
-      # entry must carry a morse-door-boot-v1 record of that environment for the door's SPKI, and its
-      # Nitro document names the boot. It then appends the pointer and archives the leaf: the canonical
-      # body, its inclusion proof, and the cosigned checkpoint the proof is against, in the shape of the
-      # TransparencyLogEntry a Rekor v2 write returns. A pointer whose leaf is not archived yet, one added
-      # by hand among them, is archived on a later run. A candidate that fails is skipped with a warning
-      # and tried again on the next run.
+      # Adds candidates the attestation no longer lists: each entry in MISSED_RECORDS, and each entry whose
+      # digest is the record digest of a door SPKI this environment's attestation or pointers name, found by
+      # reading every entry bundle of each log its candidates name, from where the last run's scan stopped.
+      # A first run, with no cached scan, starts at the log's size. Then, for each candidate not yet in
+      # <environment>.jsonl, reads the entry from the shard's tiles. The entry must carry a morse-door-boot-v1
+      # record of that environment for the door's SPKI, signed by the certificate of that very key, so an
+      # entry logged by anyone else is refused, and its Nitro document names the boot. It then appends the
+      # pointer and archives the leaf: the canonical body, its inclusion proof, and the cosigned checkpoint
+      # the proof is against, in the shape of the TransparencyLogEntry a Rekor v2 write returns. A pointer
+      # whose leaf is not archived yet, one added by hand among them, is archived on a later run. A
+      # candidate that fails is skipped with a warning. A listed one is tried again on the next run, and a
+      # scanned one too unless its entry is refused, since the next scan then starts at it.
       - id: archive
         shell: python3 -I {0}
+        env:
+          # Records a run should have found before the scan existed: boot 52b1c5effc01de34 served for about
+          # a minute in a refused roll on 2026-12-14, between two runs, and no later boot lists its record.
+          MISSED_RECORDS: >-
+            [{"environment": "prod", "log": "log2025-1.rekor.sigstore.dev", "index": 251238021,
+              "spki_sha256": "e105867312a4f098ed91035557bcae29b398620e63ab91148f11cecbafeaecdc"}]
         run: |
           import base64
           import hashlib
@@ -110,7 +131,11 @@ jobs:
           TILE_WIDTH = 256
           # Bounds one run's reads, so a long custody chain lands over several runs instead of none.
           MAX_LEAVES = 200
+          # About 38 minutes of log2025-1 at its 22 entries a second, so a run catches up on missed runs
+          # while reading at most 75 MB of entry bundles.
+          SCAN_BUNDLES = 200
           work = Path(os.environ["RUNNER_TEMP"]) / "attestation"
+          scan_dir = Path(os.environ["RUNNER_TEMP"]) / "pointers-scan"
           cache = {}
 
 
@@ -203,8 +228,7 @@ jobs:
                       return path(m - k, start + k, n - k) + [self.subtree(start, k)]
                   return path(index, 0, self.size)
 
-              def entry(self, index):
-                  n, at = divmod(index, TILE_WIDTH)
+              def bundle(self, n):
                   data, entries = self.fetch(f"entries/{tile_index(n)}", min(TILE_WIDTH, self.size - n * TILE_WIDTH)), []
                   while data:
                       length = int.from_bytes(data[:2], "big")
@@ -212,6 +236,11 @@ jobs:
                           raise ValueError(f"entry bundle {n} is truncated")
                       entries.append(data[2:2 + length])
                       data = data[2 + length:]
+                  return entries
+
+              def entry(self, index):
+                  n, at = divmod(index, TILE_WIDTH)
+                  entries = self.bundle(n)
                   if at >= len(entries):
                       raise ValueError(f"entry bundle {n} holds no entry {at}")
                   return entries[at]
@@ -292,6 +321,18 @@ jobs:
               return found
 
 
+          def key_of(certificate):
+              """The SHA-256 of the certificate's SubjectPublicKeyInfo, as DER, which the record names as spki_sha256."""
+              tbs, at = children(der(certificate)[1])[0][1], 0
+              # version [0], serialNumber, signature, issuer, validity and subject come first.
+              for skipped in range(7):
+                  start = at
+                  tag, _, at = der(tbs, at)
+                  if skipped == 0 and tag != 0xA0:
+                      raise ValueError("the certificate is not version 3")
+              return hashlib.sha256(tbs[start:at]).hexdigest()
+
+
           def oid(contents):
               arcs, value = [], 0
               for byte in contents:
@@ -369,7 +410,10 @@ jobs:
               digest = base64.b64decode(spec["data"]["digest"], validate=True)
               if digest != hashlib.sha256(f"{RECORD_TYPE}\n{spki}\n".encode()).digest():
                   raise Skip(f"the entry's digest is not the record digest of the door's SPKI {spki}")
-              record = record_of(base64.b64decode(spec["signature"]["verifier"]["x509Certificate"]["rawBytes"], validate=True))
+              certificate = base64.b64decode(spec["signature"]["verifier"]["x509Certificate"]["rawBytes"], validate=True)
+              if key_of(certificate) != spki:
+                  raise Skip(f"the entry is signed by a key other than the door's SPKI {spki}")
+              record = record_of(certificate)
               if record["type"] != RECORD_TYPE or record["environment"] != environment or record["spki_sha256"] != spki:
                   raise Skip(f"the entry carries no {environment} {RECORD_TYPE} record for SPKI {spki}")
               document = cbor(base64.b64decode(record["document"], validate=True))[0]
@@ -405,13 +449,80 @@ jobs:
               return 1
 
 
+          def read_cursors():
+              try:
+                  kept = json.loads((scan_dir / "cursor.json").read_text())
+              except (OSError, ValueError):
+                  return {}
+              if not isinstance(kept, dict):
+                  return {}
+              return {log: at for log, at in kept.items() if SHARD.fullmatch(log) and type(at) is int and at >= 0}
+
+
+          def scan(log, start, digests):
+              """The entries from start on whose body holds one of digests, read a bundle at a time up to SCAN_BUNDLES
+              bundles, and the index the next scan starts at. A bundle that does not read ends the scan there."""
+              size, tiles = checkpoint(log)[1], checkpoint(log)[3]
+              end = min(size, (start // TILE_WIDTH + SCAN_BUNDLES) * TILE_WIDTH)
+              found = []
+              for n in range(start // TILE_WIDTH, -(-end // TILE_WIDTH)):
+                  try:
+                      entries = tiles.bundle(n)
+                  except Exception as e:
+                      print(f"::warning::{log} entry bundle {n} is not scanned this run: {clean(e)}")
+                      return found, max(start, n * TILE_WIDTH)
+                  for at, body in enumerate(entries):
+                      index = n * TILE_WIDTH + at
+                      if start <= index < end:
+                          found += [(index, environment, spki) for digest, targets in digests.items() if digest in body for environment, spki in targets]
+              return found, end
+
+
+          def queued(environment):
+              """This environment's candidates as the read step wrote them, or None when its attestation did not answer."""
+              candidates = work / f"{environment}.candidates"
+              if not candidates.exists():
+                  return None
+              return [json.loads(line) for line in candidates.read_text().splitlines()]
+
+
+          listed = {environment: queued(environment) for environment in ENVIRONMENTS}
+          missed = {environment: [] for environment in ENVIRONMENTS}
+          for c in json.loads(os.environ.get("MISSED_RECORDS") or "[]"):
+              missed[c["environment"]].append({k: c[k] for k in ("log", "index", "spki_sha256")})
+
+          # Scans only the logs and SPKIs of environments whose attestation answered, so a run that reads no
+          # attestation keeps the cursor where it was.
+          digests, logs = {}, set()
+          for environment, candidates in listed.items():
+              if candidates is None:
+                  continue
+              logs |= {c["log"] for c in candidates if isinstance(c["log"], str) and SHARD.fullmatch(c["log"])}
+              for spki in {c["spki_sha256"] for c in candidates + lines_of(Path(f"{environment}.jsonl"))}:
+                  if isinstance(spki, str) and HEX64.fullmatch(spki):
+                      digest = base64.b64encode(hashlib.sha256(f"{RECORD_TYPE}\n{spki}\n".encode()).digest())
+                      digests.setdefault(digest, []).append((environment, spki))
+          cursors, scanned = read_cursors(), {environment: [] for environment in ENVIRONMENTS}
+          for log in sorted(logs):
+              try:
+                  size = checkpoint(log)[1]
+                  if log not in cursors or cursors[log] >= size:
+                      cursors[log] = size
+                      continue
+                  found, cursors[log] = scan(log, cursors[log], digests)
+              except Exception as e:
+                  print(f"::warning::{log} is not scanned this run: {clean(e)}")
+                  continue
+              for index, environment, spki in found:
+                  scanned[environment].append({"log": log, "index": index, "spki_sha256": spki, "scanned": True})
+              print(f"{log}: scanned to {cursors[log]}, {len(found)} door records")
+
           added, leaves, budget = {}, 0, MAX_LEAVES
           for environment in ENVIRONMENTS:
-              path, candidates = Path(f"{environment}.jsonl"), work / f"{environment}.candidates"
+              path = Path(f"{environment}.jsonl")
               known = {(p["log"], p["index"]) for p in lines_of(path)}
               new = []
-              for line in candidates.read_text().splitlines() if candidates.exists() else []:
-                  c = json.loads(line)
+              for c in missed[environment] + (listed[environment] or []) + scanned[environment]:
                   log, index, spki = c["log"], c["index"], c["spki_sha256"]
                   if not (isinstance(log, str) and SHARD.fullmatch(log) and type(index) is int and index >= 0 and isinstance(spki, str) and HEX64.fullmatch(spki)):
                       print(f"::warning::the read step wrote a {environment} candidate outside the pointer format, so this run skips it")
@@ -420,13 +531,22 @@ jobs:
                       continue
                   if budget == 0:
                       print(f"::warning::this run read {MAX_LEAVES} leaves, so the rest wait for the next run")
+                      for rest in scanned[environment]:
+                          if (rest["log"], rest["index"]) not in known:
+                              cursors[rest["log"]] = min(cursors[rest["log"]], rest["index"])
                       break
                   budget -= 1
                   try:
                       body, archived = read_leaf(log, index)
                       new.append(pointer_of(environment, log, index, spki, body))
+                  except Skip as e:
+                      print(f"::warning::{environment} pointer {log}/{index} is not added: {clean(e)}")
+                      continue
                   except Exception as e:
                       print(f"::warning::{environment} pointer {log}/{index} is not added this run: {clean(e)}")
+                      # A scanned entry is not found again once the cursor passes it, so the next scan starts there.
+                      if c.get("scanned"):
+                          cursors[log] = min(cursors[log], index)
                       continue
                   known.add((log, index))
                   leaves += archive(log, index, archived)
@@ -446,6 +566,9 @@ jobs:
                       leaves += archive(p["log"], p["index"], read_leaf(p["log"], p["index"])[1])
                   except Exception as e:
                       print(f"::warning::the leaf of {p['log']}/{p['index']} is not archived this run: {clean(e)}")
+
+          scan_dir.mkdir(parents=True, exist_ok=True)
+          (scan_dir / "cursor.json").write_text(json.dumps(cursors, sort_keys=True) + "\n")
 
           summary = ", ".join(f"{n} {environment}" for environment, n in added.items()) or "no"
           (work / "message").write_text(f"Add {summary} pointers and archive {leaves} leaves\n")
@@ -472,3 +595,9 @@ jobs:
             git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" rebase origin/main
             git -c "$auth" push origin HEAD:main
           fi
+
+      # Saved only once the pointers the scan found are on main, so a failed push scans the same entries again.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pointers-scan
+          key: pointers-scan-${{ github.run_id }}-${{ github.run_attempt }}

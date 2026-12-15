@@ -96,8 +96,10 @@ jobs:
   # Runs pointers.yml's read and archive steps against recorded attestations that name real door boot
   # records, read live from the shard: the vault's dev boot at log2025-1.rekor.sigstore.dev index
   # 194119183, whose document carries the version 1 proof, and a prod boot at index 231245592, whose
-  # document carries version 2. Then checks each archived leaf with the watcher's own verifier, check_door.py
-  # and door_records.py as trymorse/morse-enclave publishes them at the pinned commit.
+  # document carries version 2. The scan reads the stretch of the log around prod boot 52b1c5effc01de34,
+  # which served for about a minute and no attestation lists any more. Then checks each archived leaf with
+  # the watcher's own verifier, check_door.py and door_records.py as trymorse/morse-enclave publishes them
+  # at the pinned commit.
   pointers:
     runs-on: ubuntu-24.04
     steps:
@@ -165,10 +167,10 @@ jobs:
             | .receipts = .instances')
           printf '%s\n' "$hostile" >"$fixtures/hostile.json"
 
-          # Runs the two steps in a records checkout, with prod and dev answering from the given URLs.
+          # Runs the two steps in a records checkout, with prod and dev answering from the given URLs, in the
+          # runner temp folder given as a third argument or a new one.
           run() {
-            local temp
-            temp=$(mktemp -d)
+            local temp=${3:-$(mktemp -d)}
             (cd "$records" && RUNNER_TEMP=$temp PROD_ATTESTATION=$1 DEV_ATTESTATION=$2 bash --noprofile --norc -eo pipefail "$read_step" \
               && RUNNER_TEMP=$temp python3 -I "$archive_step")
           }
@@ -240,6 +242,45 @@ jobs:
           run "file://$fixtures/missing.json" "file://$fixtures/hostile.json" || fail "a run over hostile fields failed"
           [ ! -e "$mark" ] || fail "a field in the attestation ran a command"
           [ "$(cat "$records/dev.jsonl" 2>/dev/null)" = "$pointer" ] || fail "hostile fields changed the pointers: $(cat "$records/dev.jsonl" 2>/dev/null)"
+
+          # Boot 52b1c5effc01de34 logged its record at index 251238021 and was gone before the next pointers
+          # run, and the attestation since lists only boot 1fd5a3c4b5c0285e's receipt at 251239219. A scan from a
+          # cursor before both finds that record and the two later records of the same SPKI, 200 bundles on.
+          short='{"log": "log2025-1.rekor.sigstore.dev", "index": 251238021, "spki_sha256": "'$spki_v2'", "boot": "52b1c5effc01de34"}'
+          restored='{"log": "log2025-1.rekor.sigstore.dev", "index": 251239219, "spki_sha256": "'$spki_v2'", "boot": "1fd5a3c4b5c0285e"}'
+          cat >"$fixtures/short.json" <<EOF
+          {"object": "proxy_attestation", "environment": "prod", "proxy_time": 1797278800, "instances": ["hEShATgi"],
+           "receipts": [{"door": {"spki_sha256": "$spki_v2", "records": [{"log": "log2025-1.rekor.sigstore.dev", "index": 251239219}]}}]}
+          EOF
+          fresh
+          temp=$(mktemp -d)
+          mkdir "$temp/pointers-scan"
+          printf '{"log2025-1.rekor.sigstore.dev": 251237900}\n' >"$temp/pointers-scan/cursor.json"
+          run "file://$fixtures/short.json" "file://$fixtures/missing.json" "$temp" || fail "a run scanning the log failed"
+          expected=$(printf '%s\n' "$restored" "$short" \
+            '{"log": "log2025-1.rekor.sigstore.dev", "index": 251273334, "spki_sha256": "'$spki_v2'", "boot": "bc50140e69a511db"}' \
+            '{"log": "log2025-1.rekor.sigstore.dev", "index": 251281935, "spki_sha256": "'$spki_v2'", "boot": "04ae3e7ba2140ddc"}')
+          [ "$(cat "$records/prod.jsonl" 2>/dev/null)" = "$expected" ] || fail "the scan gave prod.jsonl $(cat "$records/prod.jsonl" 2>/dev/null)"
+          verified prod || fail "check-door does not verify the leaves the scan archived"
+          # 251237900 is in bundle 981398, and the scan reads 200 bundles from there.
+          [ "$(jq -c . "$temp/pointers-scan/cursor.json")" = '{"log2025-1.rekor.sigstore.dev":251289088}' ] \
+            || fail "the scan left the cursor at $(cat "$temp/pointers-scan/cursor.json")"
+
+          # With no cursor, a run starts the scan at the log's size and adds only what the attestation lists.
+          fresh
+          temp=$(mktemp -d)
+          run "file://$fixtures/short.json" "file://$fixtures/missing.json" "$temp" || fail "a first scan failed"
+          [ "$(cat "$records/prod.jsonl" 2>/dev/null)" = "$restored" ] \
+            || fail "a run with no cursor gave prod.jsonl $(cat "$records/prod.jsonl" 2>/dev/null)"
+          [ "$(jq '."log2025-1.rekor.sigstore.dev" > 251281935' "$temp/pointers-scan/cursor.json")" = true ] \
+            || fail "a run with no cursor left the cursor at $(cat "$temp/pointers-scan/cursor.json")"
+
+          # MISSED_RECORDS as pointers.yml passes it adds boot 52b1c5effc01de34's pointer with no attestation at all.
+          fresh
+          missed=$(yq -e '.jobs.pointers.steps[] | select(.id == "archive") | .env.MISSED_RECORDS' .github/workflows/pointers.yml)
+          MISSED_RECORDS=$missed run "file://$fixtures/missing.json" "file://$fixtures/missing.json" || fail "a run adding the missed records failed"
+          [ "$(cat "$records/prod.jsonl" 2>/dev/null)" = "$short" ] || fail "MISSED_RECORDS gave prod.jsonl $(cat "$records/prod.jsonl" 2>/dev/null)"
+          verified prod || fail "check-door does not verify the leaf of the missed record"
 
           fresh
           printf '%s\n' "$pointer" >"$records/dev.jsonl"
